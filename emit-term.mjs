@@ -205,7 +205,8 @@ function emitLink(fieldName, rustFieldName, typeNode, indent, doc, lines) {
   }
   const escaped = escapeTermText(rustFieldName)
   if (isSimpleType(typeNode)) {
-    lines.push(`${indent}link ${fieldName}, like ${typeNode.name}, name '${escaped}'`)
+    lines.push(`${indent}link ${fieldName}, like ${typeNode.name}`)
+    lines.push(`${indent}  name '${escaped}'`)
   } else {
     lines.push(`${indent}link ${fieldName}`)
     emitLikeBlock(typeNode, `${indent}  `, lines)
