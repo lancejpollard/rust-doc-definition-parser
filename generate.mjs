@@ -189,8 +189,13 @@ function emitCrateTree(rootNode, rustDir, rustcVersion, writtenSet) {
     }
 
     if (node.itemEntries.length > 0) {
+      const firstFullPath = node.itemEntries[0].rustFullPath || ''
+      const lastSeparator = firstFullPath.lastIndexOf('::')
+      const rustModulePath =
+        lastSeparator > 0 ? firstFullPath.slice(0, lastSeparator) : firstFullPath
       const content = emitItemFile({
         rustcVersion,
+        rustModulePath,
         entries: node.itemEntries,
         extraBears: bearPaths,
       })
