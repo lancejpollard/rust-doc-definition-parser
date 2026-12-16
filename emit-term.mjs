@@ -3,11 +3,12 @@
  *
  * Emits strictly modern Term 3.8 syntax:
  *  - Single-quoted strings `'...'` with `'`, `\`, `{`, `}` escaped
- *  - Zero obsolete 2021 keywords (`suit`, `cite free`, `free seed`, `like form`)
+ *  - Zero obsolete 2021 keywords (`cite free`, `free seed`, `like form`, `head`)
+ *  - `load <module> / find <symbol>` imports for all referenced types
  *  - `form <kebab>, name '<rust::path::Name>'`
- *  - `head <t>`, `base <trait>`, `link <field>, like <type>, name '<rust_field>'`
+ *  - `suit <t>`, `base <trait>`, `link <field>, like <type>, name '<rust_field>'`
  *  - `case <variant>, name '<Variant>'`
- *  - `task <method>, name '<rust_method>'` with `head`, `mark async`, `take`, `like`
+ *  - `task <method>, name '<rust_method>'` with `suit`, `mark async`, `take`, `like`
  *
  * Pure Node ESM — zero external dependencies.
  */
@@ -28,6 +29,37 @@ const INTEGER_TYPES = new Set([
 ])
 
 const FLOAT_TYPES = new Set(['f16', 'f32', 'f64', 'f128'])
+
+const BUILTIN_TYPES = new Set([
+  'void',
+  'boolean',
+  'text',
+  'number',
+  'float',
+  'dynamic',
+  'unknown',
+  'any',
+  'bytes',
+  'list',
+  'hash',
+  'task',
+])
+
+const SHARED_TYPE_IMPORTS = new Map([
+  ['maybe', { importPath: '@term/platform/shared/maybe', formName: 'maybe', suitsCount: 1 }],
+  ['never', { importPath: '@term/platform/shared/never', formName: 'never', suitsCount: 0 }],
+  ['result', { importPath: '@term/base/result', formName: 'result', suitsCount: 2 }],
+  ['pair', { importPath: '@term/base/pair', formName: 'pair', suitsCount: 2 }],
+  ['rune', { importPath: '@term/base/rune', formName: 'rune', suitsCount: 0 }],
+])
+
+const RESERVED_SUIT_NAMES = new Set([
+  ...BUILTIN_TYPES,
+  ...SHARED_TYPE_IMPORTS.keys(),
+  'self',
+  'or',
+  'and',
+])
 
 export function escapeTermText(value) {
   return String(value)
@@ -65,6 +97,14 @@ export function toKebabCase(raw) {
   if (!s) return 'value'
   if (/^[0-9]/.test(s)) s = `item-${s}`
   return s
+}
+
+export function mapSuitName(rawName) {
+  const kebab = toKebabCase(rawName)
+  if (RESERVED_SUIT_NAMES.has(kebab)) {
+    return `${kebab}-type`
+  }
+  return kebab
 }
 
 /**
@@ -105,10 +145,13 @@ export function mapRustType(typeAst, selfKebab = 'self') {
       if (typeAst.elements.length === 1) {
         return mapRustType(typeAst.elements[0], selfKebab)
       }
-      return {
-        name: typeAst.elements.length === 2 ? 'pair' : 'tuple',
-        args: typeAst.elements.map((el) => mapRustType(el, selfKebab)),
+      if (typeAst.elements.length === 2) {
+        return {
+          name: 'pair',
+          args: typeAst.elements.map((el) => mapRustType(el, selfKebab)),
+        }
       }
+      return { name: 'dynamic', args: [] }
     }
 
     case 'fn':
@@ -155,13 +198,11 @@ export function mapRustType(typeAst, selfKebab = 'self') {
           return { name: 'result', args: [args[0], args[1]] }
         }
         if (args.length === 1) {
-          // Module alias like `io::Result<T>`
           return {
             name: 'result',
             args: [args[0], { name: 'error', args: [] }],
           }
         }
-        // `fmt::Result`
         return {
           name: 'result',
           args: [
@@ -187,6 +228,114 @@ export function mapRustType(typeAst, selfKebab = 'self') {
     default:
       return { name: 'any', args: [] }
   }
+}
+
+function createImportTracker(reservedLocalNames) {
+  const byKey = new Map() // `${importPath}::${formName}` -> { importPath, formName, localName }
+  const usedLocalNames = new Set(reservedLocalNames)
+
+  return {
+    add(importPath, formName, disambigPrefix = '') {
+      const key = `${importPath}::${formName}`
+      const existing = byKey.get(key)
+      if (existing) return existing.localName
+
+      let localName = formName
+      if (usedLocalNames.has(localName)) {
+        const prefixed = disambigPrefix ? `${disambigPrefix}-${formName}` : ''
+        if (prefixed && !usedLocalNames.has(prefixed)) {
+          localName = prefixed
+        } else {
+          let suffix = 2
+          while (usedLocalNames.has(`${formName}-${suffix}`)) suffix += 1
+          localName = `${formName}-${suffix}`
+        }
+      }
+      usedLocalNames.add(localName)
+      byKey.set(key, { importPath, formName, localName })
+      return localName
+    },
+    entries() {
+      return [...byKey.values()]
+    },
+  }
+}
+
+function resolveTypeNode(typeNode, scopeSuits, localForms, resolver, importTracker, currentImportPath) {
+  if (!typeNode) return { name: 'void', args: [] }
+  const name = typeNode.name
+  const mutable = typeNode.mutable
+
+  if (BUILTIN_TYPES.has(name)) {
+    if (name === 'list') {
+      const item = typeNode.args?.[0]
+        ? resolveTypeNode(typeNode.args[0], scopeSuits, localForms, resolver, importTracker, currentImportPath)
+        : { name: 'any', args: [] }
+      return { name: 'list', args: [item], mutable }
+    }
+    if (name === 'hash') {
+      const k = typeNode.args?.[0]
+        ? resolveTypeNode(typeNode.args[0], scopeSuits, localForms, resolver, importTracker, currentImportPath)
+        : { name: 'any', args: [] }
+      const v = typeNode.args?.[1]
+        ? resolveTypeNode(typeNode.args[1], scopeSuits, localForms, resolver, importTracker, currentImportPath)
+        : { name: 'any', args: [] }
+      return { name: 'hash', args: [k, v], mutable }
+    }
+    return { name, args: [], mutable }
+  }
+
+  if (scopeSuits.has(name)) {
+    return { name: scopeSuits.get(name), args: [], mutable }
+  }
+
+  const shared = SHARED_TYPE_IMPORTS.get(name)
+  if (shared) {
+    const localName = importTracker.add(shared.importPath, shared.formName, 'shared')
+    const resolvedArgs =
+      shared.suitsCount > 0 && typeNode.args && typeNode.args.length > 0
+        ? typeNode.args
+            .slice(0, shared.suitsCount)
+            .map((a) => resolveTypeNode(a, scopeSuits, localForms, resolver, importTracker, currentImportPath))
+        : []
+    return { name: localName, args: resolvedArgs, mutable }
+  }
+
+  if (localForms.has(name)) {
+    const localInfo = localForms.get(name)
+    const resolvedArgs =
+      localInfo.suitsCount > 0 && typeNode.args && typeNode.args.length > 0
+        ? typeNode.args
+            .slice(0, localInfo.suitsCount)
+            .map((a) => resolveTypeNode(a, scopeSuits, localForms, resolver, importTracker, currentImportPath))
+        : []
+    return { name, args: resolvedArgs, mutable }
+  }
+
+  if (resolver) {
+    const found = resolver(name)
+    if (found) {
+      if (found.importPath === currentImportPath) {
+        const resolvedArgs =
+          found.suitsCount > 0 && typeNode.args && typeNode.args.length > 0
+            ? typeNode.args
+                .slice(0, found.suitsCount)
+                .map((a) => resolveTypeNode(a, scopeSuits, localForms, resolver, importTracker, currentImportPath))
+            : []
+        return { name: found.formName, args: resolvedArgs, mutable }
+      }
+      const localName = importTracker.add(found.importPath, found.formName, found.disambigPrefix)
+      const resolvedArgs =
+        found.suitsCount > 0 && typeNode.args && typeNode.args.length > 0
+          ? typeNode.args
+              .slice(0, found.suitsCount)
+              .map((a) => resolveTypeNode(a, scopeSuits, localForms, resolver, importTracker, currentImportPath))
+          : []
+      return { name: localName, args: resolvedArgs, mutable }
+    }
+  }
+
+  return { name: 'dynamic', args: [], mutable }
 }
 
 function isSimpleType(typeNode) {
@@ -218,7 +367,18 @@ function emitLink(fieldName, rustFieldName, typeNode, indent, doc, lines) {
   }
 }
 
-function emitTask(fnItem, rustName, indent, selfKebab, ownerGenerics, lines) {
+function emitTask(
+  fnItem,
+  rustName,
+  indent,
+  selfKebab,
+  ownerSuitsMap,
+  localForms,
+  resolver,
+  importTracker,
+  currentImportPath,
+  lines,
+) {
   const cleanDoc = sanitizeComment(fnItem.doc)
   if (cleanDoc) {
     lines.push(`${indent}# ${cleanDoc}`)
@@ -234,12 +394,16 @@ function emitTask(fnItem, rustName, indent, selfKebab, ownerGenerics, lines) {
   }
 
   // Generic parameters introduced by this function/method
-  const seenHeads = new Set(ownerGenerics || [])
+  const scopeSuits = new Map(ownerSuitsMap || [])
+  const emittedSuitNames = new Set(scopeSuits.values())
   for (const g of fnItem.generics || []) {
-    const gKebab = toKebabCase(g.name)
-    if (!seenHeads.has(gKebab)) {
-      seenHeads.add(gKebab)
-      lines.push(`${bodyIndent}head ${gKebab}`)
+    const rawKebab = toKebabCase(g.name)
+    const suitName = mapSuitName(g.name)
+    if (!emittedSuitNames.has(suitName)) {
+      emittedSuitNames.add(suitName)
+      scopeSuits.set(rawKebab, suitName)
+      scopeSuits.set(suitName, suitName)
+      lines.push(`${bodyIndent}suit ${suitName}`)
     }
   }
 
@@ -262,7 +426,15 @@ function emitTask(fnItem, rustName, indent, selfKebab, ownerGenerics, lines) {
     }
     usedParamNames.add(paramKebab)
 
-    const mapped = mapRustType(param.type, selfKebab)
+    const rawMapped = mapRustType(param.type, selfKebab)
+    const mapped = resolveTypeNode(
+      rawMapped,
+      scopeSuits,
+      localForms,
+      resolver,
+      importTracker,
+      currentImportPath,
+    )
     const isFlex = Boolean(param.mutable || mapped.mutable)
 
     if (isSimpleType(mapped)) {
@@ -280,14 +452,29 @@ function emitTask(fnItem, rustName, indent, selfKebab, ownerGenerics, lines) {
   }
 
   // Return type
-  const retMapped = mapRustType(fnItem.returnType, selfKebab)
+  const rawRet = mapRustType(fnItem.returnType, selfKebab)
+  const retMapped = resolveTypeNode(
+    rawRet,
+    scopeSuits,
+    localForms,
+    resolver,
+    importTracker,
+    currentImportPath,
+  )
   if (retMapped.mutable) {
     lines.push(`${bodyIndent}# returns mutable reference`)
   }
   emitLikeBlock(retMapped, bodyIndent, lines)
 }
 
-function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
+function emitSingleItemBody(
+  lines,
+  { rustFullPath, exportName, item },
+  localForms,
+  resolver,
+  importTracker,
+  currentImportPath,
+) {
   const kebabName = toKebabCase(exportName)
   const escapedFullPath = escapeTermText(rustFullPath)
 
@@ -303,12 +490,16 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
     }
     lines.push(`form ${kebabName}, name '${escapedFullPath}'`)
 
-    const ownerGenerics = new Set()
+    const ownerSuitsMap = new Map()
+    const emittedSuits = new Set()
     for (const g of item.generics || []) {
-      const gKebab = toKebabCase(g.name)
-      if (!ownerGenerics.has(gKebab)) {
-        ownerGenerics.add(gKebab)
-        lines.push(`  head ${gKebab}`)
+      const rawKebab = toKebabCase(g.name)
+      const suitName = mapSuitName(g.name)
+      if (!emittedSuits.has(suitName)) {
+        emittedSuits.add(suitName)
+        ownerSuitsMap.set(rawKebab, suitName)
+        ownerSuitsMap.set(suitName, suitName)
+        lines.push(`  suit ${suitName}`)
       }
     }
 
@@ -320,9 +511,22 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
         : [...(item.supertraits || []), ...(item.implementedTraits || [])]
     for (const tr of [...baseSources].sort()) {
       const trKebab = toKebabCase(tr)
-      if (trKebab && trKebab !== kebabName && !baseSet.has(trKebab)) {
-        baseSet.add(trKebab)
-        lines.push(`  base ${trKebab}`)
+      if (!trKebab || trKebab === kebabName || BUILTIN_TYPES.has(trKebab)) continue
+      let resolvedBaseName = null
+      if (localForms.has(trKebab)) {
+        resolvedBaseName = trKebab
+      } else if (resolver) {
+        const found = resolver(trKebab)
+        if (found) {
+          resolvedBaseName =
+            found.importPath === currentImportPath
+              ? found.formName
+              : importTracker.add(found.importPath, found.formName, found.disambigPrefix)
+        }
+      }
+      if (resolvedBaseName && resolvedBaseName !== kebabName && !baseSet.has(resolvedBaseName)) {
+        baseSet.add(resolvedBaseName)
+        lines.push(`  base ${resolvedBaseName}`)
       }
     }
 
@@ -338,7 +542,15 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
           fKebab = `${fKebab}-${n}`
         }
         usedFields.add(fKebab)
-        const mapped = mapRustType(field.type, kebabName)
+        const rawMapped = mapRustType(field.type, kebabName)
+        const mapped = resolveTypeNode(
+          rawMapped,
+          ownerSuitsMap,
+          localForms,
+          resolver,
+          importTracker,
+          currentImportPath,
+        )
         emitLink(fKebab, field.name, mapped, '  ', field.doc, lines)
       }
     }
@@ -363,7 +575,15 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
             vfKebab = `${vfKebab}-${n}`
           }
           usedVFields.add(vfKebab)
-          const mapped = mapRustType(vf.type, kebabName)
+          const rawMapped = mapRustType(vf.type, kebabName)
+          const mapped = resolveTypeNode(
+            rawMapped,
+            ownerSuitsMap,
+            localForms,
+            resolver,
+            importTracker,
+            currentImportPath,
+          )
           emitLink(vfKebab, vf.name, mapped, '    ', vf.doc, lines)
         }
       }
@@ -377,7 +597,15 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
         let cKebab = toKebabCase(c.name)
         if (usedConsts.has(cKebab)) continue
         usedConsts.add(cKebab)
-        const mapped = mapRustType(c.type, kebabName)
+        const rawMapped = mapRustType(c.type, kebabName)
+        const mapped = resolveTypeNode(
+          rawMapped,
+          ownerSuitsMap,
+          localForms,
+          resolver,
+          importTracker,
+          currentImportPath,
+        )
         emitLink(cKebab, c.name, mapped, '  ', c.doc, lines)
       }
     }
@@ -395,7 +623,11 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
           method.name,
           '  ',
           kebabName,
-          ownerGenerics,
+          ownerSuitsMap,
+          localForms,
+          resolver,
+          importTracker,
+          currentImportPath,
           lines,
         )
       }
@@ -406,24 +638,87 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
       lines.push(`# ${cleanDoc}`)
     }
     lines.push(`form ${kebabName}, name '${escapedFullPath}'`)
-    const seenHeads = new Set()
+    const ownerSuitsMap = new Map()
+    const emittedSuits = new Set()
     for (const g of item.generics || []) {
-      const gKebab = toKebabCase(g.name)
-      if (!seenHeads.has(gKebab)) {
-        seenHeads.add(gKebab)
-        lines.push(`  head ${gKebab}`)
+      const rawKebab = toKebabCase(g.name)
+      const suitName = mapSuitName(g.name)
+      if (!emittedSuits.has(suitName)) {
+        emittedSuits.add(suitName)
+        ownerSuitsMap.set(rawKebab, suitName)
+        ownerSuitsMap.set(suitName, suitName)
+        lines.push(`  suit ${suitName}`)
       }
     }
     if (item.targetType) {
-      const mapped = mapRustType(item.targetType, kebabName)
+      const rawMapped = mapRustType(item.targetType, kebabName)
+      const mapped = resolveTypeNode(
+        rawMapped,
+        ownerSuitsMap,
+        localForms,
+        resolver,
+        importTracker,
+        currentImportPath,
+      )
       emitLikeBlock(mapped, '  ', lines)
     }
   } else if (item.kind === 'fn') {
-    emitTask(item, rustFullPath, '', 'self', new Set(), lines)
+    emitTask(
+      item,
+      rustFullPath,
+      '',
+      'self',
+      new Map(),
+      localForms,
+      resolver,
+      importTracker,
+      currentImportPath,
+      lines,
+    )
   } else if (item.kind === 'const' || item.kind === 'static') {
-    const mapped = mapRustType(item.type, 'self')
+    const rawMapped = mapRustType(item.type, 'self')
+    const mapped = resolveTypeNode(
+      rawMapped,
+      new Map(),
+      localForms,
+      resolver,
+      importTracker,
+      currentImportPath,
+    )
     emitLink(kebabName, rustFullPath, mapped, '', item.doc, lines)
   }
+}
+
+function formatImportHeader(importTracker) {
+  const byPath = new Map()
+  for (const entry of importTracker.entries()) {
+    if (!byPath.has(entry.importPath)) byPath.set(entry.importPath, [])
+    byPath.get(entry.importPath).push(entry)
+  }
+  const sortedPaths = [...byPath.keys()].sort((a, b) => {
+    const rank = (p) =>
+      p.startsWith('@term/base/') ? 0 : p.startsWith('@term/platform/shared/') ? 1 : 2
+    const ra = rank(a)
+    const rb = rank(b)
+    if (ra !== rb) return ra - rb
+    return a.localeCompare(b)
+  })
+  const lines = []
+  for (const importPath of sortedPaths) {
+    lines.push('')
+    lines.push(`load ${importPath}`)
+    const finds = byPath
+      .get(importPath)
+      .sort((a, b) => a.formName.localeCompare(b.formName) || a.localName.localeCompare(b.localName))
+    for (const f of finds) {
+      if (f.localName !== f.formName) {
+        lines.push(`  find ${f.formName}, name ${f.localName}`)
+      } else {
+        lines.push(`  find ${f.formName}`)
+      }
+    }
+  }
+  return lines
 }
 
 /**
@@ -434,19 +729,14 @@ function emitSingleItemBody(lines, { rustFullPath, exportName, item }) {
 export function emitItemFile({
   rustcVersion,
   rustModulePath = '',
+  currentImportPath = '',
   entries,
   extraBears = [],
+  resolveImport = null,
 }) {
-  const lines = [
+  const headerLines = [
     `# Generated by rust-doc-definition-parser from ${sanitizeComment(rustcVersion)}`,
   ]
-
-  if (rustModulePath) {
-    const dockAlias = `platform-rust-${toKebabCase(rustModulePath)}`
-    lines.push('')
-    lines.push('dock load')
-    lines.push(`  load 'rust:${escapeTermText(rustModulePath)}', name ${dockAlias}`)
-  }
 
   const kindOrder = {
     struct: 0,
@@ -462,18 +752,59 @@ export function emitItemFile({
     (a, b) => (kindOrder[a.item.kind] ?? 9) - (kindOrder[b.item.kind] ?? 9),
   )
 
+  const localForms = new Map()
+  const reservedLocalNames = new Set([...BUILTIN_TYPES])
   for (const entry of sorted) {
-    lines.push('')
-    emitSingleItemBody(lines, entry)
-  }
-
-  if (extraBears.length > 0) {
-    lines.push('')
-    for (const bearPath of extraBears) {
-      lines.push(`bear ${bearPath}`)
+    const k = entry.item.kind
+    const kebab = toKebabCase(entry.exportName)
+    if (k === 'struct' || k === 'enum' || k === 'union' || k === 'trait' || k === 'type') {
+      const suitsCount = new Set((entry.item.generics || []).map((g) => mapSuitName(g.name))).size
+      localForms.set(kebab, { suitsCount })
+      reservedLocalNames.add(kebab)
+    }
+    for (const g of entry.item.generics || []) {
+      reservedLocalNames.add(mapSuitName(g.name))
+    }
+    for (const m of entry.item.methods || []) {
+      for (const g of m.generics || []) {
+        reservedLocalNames.add(mapSuitName(g.name))
+      }
     }
   }
 
+  const importTracker = createImportTracker(reservedLocalNames)
+  const bodyLines = []
+
+  for (const entry of sorted) {
+    bodyLines.push('')
+    emitSingleItemBody(
+      bodyLines,
+      entry,
+      localForms,
+      resolveImport,
+      importTracker,
+      currentImportPath,
+    )
+  }
+
+  if (extraBears.length > 0) {
+    bodyLines.push('')
+    for (const bearPath of extraBears) {
+      bodyLines.push(`bear ${bearPath}`)
+    }
+  }
+
+  const importLines = formatImportHeader(importTracker)
+  const bindLines = []
+  if (rustModulePath) {
+    const bindAlias = `platform-rust-${toKebabCase(rustModulePath)}`
+    bindLines.push('')
+    bindLines.push(
+      `bind ${bindAlias}, name 'rust:${escapeTermText(rustModulePath)}'`,
+    )
+  }
+
+  const lines = [...headerLines, ...importLines, ...bindLines, ...bodyLines]
   return `${lines.join('\n').trimEnd()}\n`
 }
 

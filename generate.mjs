@@ -18,7 +18,7 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { emitBarrelFile, emitItemFile, toKebabCase } from './emit-term.mjs'
+import { emitBarrelFile, emitItemFile, mapSuitName, toKebabCase } from './emit-term.mjs'
 import { parseCrate } from './rust-parser.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -164,11 +164,83 @@ function buildCrateTree(crateResult) {
   return rootNode
 }
 
-function emitCrateTree(rootNode, rustDir, rustcVersion, writtenSet) {
+function buildRustSymbolIndex(treesByCrate) {
+  const byFormName = new Map()
+  const FORM_KINDS = new Set(['struct', 'enum', 'union', 'trait', 'type'])
+
+  function walk(node, crateName, relSegments) {
+    const currentSegments = [...relSegments, node.kebabName]
+    const relPath = currentSegments.join('/')
+    const parentModule = relSegments.join('/')
+    const importPath = `@term/platform/rust/${relPath}`
+
+    for (const entry of node.itemEntries) {
+      if (!FORM_KINDS.has(entry.item.kind)) continue
+      const formName = toKebabCase(entry.exportName)
+      const suitsCount = new Set((entry.item.generics || []).map((g) => mapSuitName(g.name))).size
+      const disambigPrefix =
+        relSegments.length > 0 ? relSegments[relSegments.length - 1] : crateName
+      const rec = {
+        crateName,
+        parentModule,
+        relPath,
+        importPath,
+        formName,
+        suitsCount,
+        depth: currentSegments.length,
+        disambigPrefix,
+      }
+      if (!byFormName.has(formName)) byFormName.set(formName, [])
+      byFormName.get(formName).push(rec)
+    }
+
+    for (const child of node.children.values()) {
+      walk(child, crateName, currentSegments)
+    }
+  }
+
+  for (const [crateName, rootNode] of treesByCrate.entries()) {
+    walk(rootNode, crateName, [])
+  }
+
+  const CRATE_RANK = { std: 0, core: 1, alloc: 2 }
+
+  return function makeResolver(currentCrate, currentParentModule) {
+    return function resolveImport(formName) {
+      const candidates = byFormName.get(formName)
+      if (!candidates || candidates.length === 0) return null
+
+      let best = candidates[0]
+      let bestScore = score(best)
+      for (let i = 1; i < candidates.length; i += 1) {
+        const s = score(candidates[i])
+        if (s < bestScore) {
+          best = candidates[i]
+          bestScore = s
+        }
+      }
+      return best
+
+      function score(c) {
+        const osPenalty = c.relPath.includes('/os/') ? 150 : 0
+        if (c.crateName === currentCrate && c.parentModule === currentParentModule) {
+          return c.depth + osPenalty
+        }
+        if (c.crateName === currentCrate) {
+          return 100 + c.depth + osPenalty
+        }
+        return 200 + (CRATE_RANK[c.crateName] ?? 9) * 50 + c.depth + osPenalty
+      }
+    }
+  }
+}
+
+function emitCrateTree(rootNode, crateName, rustDir, rustcVersion, writtenSet, makeResolver) {
   let fileCount = 0
   let itemCount = 0
 
-  function emitNode(node, parentDir) {
+  function emitNode(node, parentDir, relSegments) {
+    const currentSegments = [...relSegments, node.kebabName]
     const filePath = join(parentDir, `${node.kebabName}.term`)
     const childDir = join(parentDir, node.kebabName)
 
@@ -178,7 +250,7 @@ function emitCrateTree(rootNode, rustDir, rustcVersion, writtenSet) {
 
     const bearPaths = []
     for (const child of sortedChildren) {
-      const emitted = emitNode(child, childDir)
+      const emitted = emitNode(child, childDir, currentSegments)
       if (emitted) {
         bearPaths.push(`./${node.kebabName}/${child.kebabName}`)
       }
@@ -193,11 +265,15 @@ function emitCrateTree(rootNode, rustDir, rustcVersion, writtenSet) {
       const lastSeparator = firstFullPath.lastIndexOf('::')
       const rustModulePath =
         lastSeparator > 0 ? firstFullPath.slice(0, lastSeparator) : firstFullPath
+      const currentImportPath = `@term/platform/rust/${currentSegments.join('/')}`
+      const parentModule = relSegments.join('/')
       const content = emitItemFile({
         rustcVersion,
         rustModulePath,
+        currentImportPath,
         entries: node.itemEntries,
         extraBears: bearPaths,
+        resolveImport: makeResolver(crateName, parentModule),
       })
       writeTermFile(filePath, content, writtenSet)
       fileCount += 1
@@ -214,7 +290,7 @@ function emitCrateTree(rootNode, rustDir, rustcVersion, writtenSet) {
     return true
   }
 
-  emitNode(rootNode, rustDir)
+  emitNode(rootNode, rustDir, [])
   return { fileCount, itemCount }
 }
 
@@ -227,6 +303,8 @@ function main() {
 
   const stats = {}
   const crateBears = []
+  const parsedCrates = new Map()
+  const treesByCrate = new Map()
 
   for (const crateName of CRATES) {
     const srcDir = resolved.crates[crateName]
@@ -236,12 +314,22 @@ function main() {
       )
     }
     const crateResult = parseCrate(crateName, srcDir)
-    const tree = buildCrateTree(crateResult)
+    parsedCrates.set(crateName, crateResult)
+    treesByCrate.set(crateName, buildCrateTree(crateResult))
+  }
+
+  const makeResolver = buildRustSymbolIndex(treesByCrate)
+
+  for (const crateName of CRATES) {
+    const crateResult = parsedCrates.get(crateName)
+    const tree = treesByCrate.get(crateName)
     const { fileCount, itemCount } = emitCrateTree(
       tree,
+      crateName,
       rustDir,
       resolved.rustcVersion,
       writtenSet,
+      makeResolver,
     )
     stats[crateName] = {
       modules: crateResult.publicModules.size,
